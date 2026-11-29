@@ -14,7 +14,7 @@ const store = {
   del(k) { try { localStorage.removeItem(k); } catch (e) {} }
 };
 
-const S = { token: store.get('erp_token'), me: null, cats: [], maxMb: 5, ext: [], lang: 'bn', notif: { unread: 0, items: [] }, filter: {}, seq: 0, timer: null };
+const S = { files: {}, tickets: null, details: {}, token: store.get('erp_token'), me: null, cats: [], maxMb: 5, ext: [], lang: 'bn', notif: { unread: 0, items: [] }, filter: {}, seq: 0, timer: null };
 
 const t = k => (window.I18N[k] ? window.I18N[k][S.lang === 'en' ? 1 : 0] : k);
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -75,7 +75,7 @@ function onSubmit(form, fn) {
 /* ---------- Auth ---------- */
 function renderLogin() {
   top_.hidden = true;
-  view.innerHTML = `<div class="card login"><h1>${t('app')}</h1><p class="mute">${t('loginHint')}</p><div id="gbtn"></div></div>`;
+  view.innerHTML = `<div class="card login"><img class="logo big" src="logo.webp" alt="Haramain Store"><h1>${t('app')}</h1><p class="mute">${t('loginHint')}</p><div id="gbtn"></div><p id="loginMsg" class="banner" role="status" hidden></p></div>`;
   let tries = 0;
   (function init() {
     if (!$('#gbtn')) return;
@@ -90,26 +90,42 @@ async function onGoogle(resp) {
     S.token = r.token;
     store.set('erp_token', r.token);
     await start();
-  } catch (e) { toast(e.message, true); }
+  } catch (e) {
+    const box = $('#loginMsg');
+    if (box && ['REQUESTED', 'PENDING', 'REJECTED', 'INACTIVE'].includes(e.code)) { box.textContent = e.message; box.hidden = false; }
+    else toast(e.message, true);
+  }
 }
 function logout() {
   S.token = null; S.me = null; S.filter = {}; S.seq++;
-  store.del('erp_token');
+  S.files = {}; S.tickets = null; S.details = {};
+  closePreview();
+  store.del('erp_token'); store.del('erp_boot');
   clearInterval(S.timer);
   if (window.google && google.accounts) google.accounts.id.disableAutoSelect();
   renderLogin();
 }
 
-async function start() {
-  const b = await api('bootstrap');
-  S.me = b.user; S.cats = b.categories; S.maxMb = b.maxFileMb; S.ext = b.extensions; S.lang = b.user.language;
-  S.notif = { unread: 0, items: [] };
-  S.seen = null;
+function applyBoot(b) {
+  S.me = b.user; S.cats = b.categories; S.maxMb = b.maxFileMb; S.ext = b.extensions; S.lang = b.user.language; S.tickets = b.tickets;
   document.documentElement.lang = S.lang;
+}
+/* Shows the last known data immediately, then replaces it with fresh data from the server. */
+async function start() {
+  S.notif = { unread: 0, items: [] }; S.seen = null; S.details = {};
   clearInterval(S.timer);
-  await poll();
+  let cached = null;
+  try { cached = JSON.parse(store.get('erp_boot')); } catch (e) {}
+  const instant = !!(cached && cached.token === S.token);
+  if (instant) { applyBoot(cached.data); route(); }
+  else view.innerHTML = `<p class="mute">${t('loading')}</p>`;
+  const b = await api('bootstrap');
+  applyBoot(b);
+  store.set('erp_boot', JSON.stringify({ token: S.token, data: { ...b, notifications: undefined } }));
+  receive(b.notifications);
   S.timer = setInterval(poll, Math.max(15, CFG.POLL_SECONDS || 30) * 1000);
-  route();
+  // A page already on screen is only redrawn if it cannot hold unsent input.
+  if (!instant || (/^#?\/?$/.test(location.hash) && !view.contains(document.activeElement))) route(); else renderTop();
 }
 
 /* ---------- Notifications ---------- */
@@ -119,6 +135,11 @@ async function poll() {
     const me = S.me.userId;
     const n = await api('listNotifications', {}, true);
     if (!S.me || S.me.userId !== me) return;
+    receive(n);
+  } catch (e) { /* retried on next tick */ }
+}
+function receive(n) {
+    const me = S.me.userId;
     const key = 'erp_seen_' + me;
     let seen = null;
     try { seen = JSON.parse(store.get(key)); } catch (e) {}
@@ -131,20 +152,22 @@ async function poll() {
     fresh.slice(0, 5).reverse().forEach(desktop);
     if (fresh.length) {
       toast(text(fresh[0]));
+      fresh.forEach(i => delete S.details[i.ticketId]);
       if (/^#?\/?(notifications)?$/.test(location.hash) && !view.contains(document.activeElement)) route();
     }
-  } catch (e) { /* retried on next tick */ }
 }
 const text = n => (S.lang === 'en' ? n.en : n.bn);
+const linkOf = n => (n.type === 'ACCESS_REQUEST' ? '#/users' : '#/ticket/' + n.ticketId);
 function desktop(n) {
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
   try {
-    const d = new Notification(n.ticketId + ' · ' + t('app'), { body: text(n), tag: n.id });
+    const d = new Notification((n.ticketId ? n.ticketId + ' · ' : '') + t('app'), { body: text(n), tag: n.id });
     d.onclick = () => { window.focus(); openNotification(n); d.close(); };
   } catch (e) { /* some mobile browsers do not support this constructor */ }
 }
 async function openNotification(n) {
-  const target = '#/ticket/' + n.ticketId;
+  const target = linkOf(n);
+  delete S.details[n.ticketId];
   if (location.hash === target) route(); else location.hash = target;
   try { S.notif = await api('markRead', { id: n.id }, true); renderTop(); } catch (e) {}
 }
@@ -154,7 +177,7 @@ function renderTop() {
   const path = location.hash || '#/';
   const link = (h, label, extra = '') => `<a href="${h}" class="${path === h ? 'on' : ''}">${label}${extra}</a>`;
   top_.hidden = false;
-  top_.innerHTML = `<strong>${t('app')}</strong><nav>
+  top_.innerHTML = `<a class="brand" href="#/"><img class="logo" src="logo.webp" alt="Haramain Store"><strong>${t('app')}</strong></a><nav>
     ${link('#/', t('dashboard'))}${link('#/new', t('newTicket'))}
     ${link('#/notifications', t('notifications'), S.notif.unread ? `<span class="badge">${S.notif.unread}</span>` : '')}
     ${isAdmin() ? link('#/reports', t('reports')) + link('#/users', t('users')) + link('#/categories', t('categories')) + link('#/logs', t('logs')) : ''}
@@ -190,6 +213,7 @@ async function route() {
   const pages = { '': dashboard, new: newTicket, ticket: ticketPage, notifications: notifPage };
   if (isAdmin()) Object.assign(pages, { reports: reportsPage, users: usersPage, categories: categoriesPage, logs: logsPage });
   const alive = () => seq === S.seq;
+  closePreview();
   view.innerHTML = `<p class="mute">${t('loading')}</p>`;
   try { await (pages[page] || dashboard)(alive, arg); }
   catch (e) { if (alive()) view.innerHTML = `<div class="card">${esc(e.message)} <button id="retry">${t('refresh')}</button></div>`; const r = $('#retry'); if (r) r.onclick = route; }
@@ -212,7 +236,9 @@ function cardsFor() {
 }
 
 async function dashboard(alive) {
-  const list = await api('listTickets');
+  let list = S.tickets;
+  const stale = !!list;
+  if (!list) list = S.tickets = await api('listTickets');
   if (!alive()) return;
   const cards = cardsFor(), f = S.filter;
   const depts = [...new Set(list.map(x => x.department).filter(Boolean))].sort();
@@ -235,7 +261,10 @@ async function dashboard(alive) {
       (!f.status || x.status === f.status) && (!f.priority || x.priority === f.priority) && (!f.category || x.category === f.category) &&
       (!f.dept || x.department === f.dept) && (!f.mine || x.createdBy.toLowerCase() === S.me.email.toLowerCase()) &&
       (!q || [x.ticketId, x.subject, x.description, x.creatorName, x.createdBy].join(' ').toLowerCase().includes(q)));
-    view.querySelectorAll('.stat').forEach(b => b.classList.toggle('on', b.dataset.c === card[0]));
+    view.querySelectorAll('.stat').forEach(b => {
+      b.classList.toggle('on', b.dataset.c === card[0]);
+      $('b', b).textContent = list.filter(cards.find(c => c[0] === b.dataset.c)[2]).length;
+    });
     $('#rows').innerHTML = rows.length ? `<table><thead><tr>${['ticketId', 'subject', 'creator', 'category', 'priority', 'status', 'updated'].map(k => `<th>${t(k)}</th>`).join('')}</tr></thead><tbody>
       ${rows.slice(0, 200).map(x => `<tr><td><a class="tid" href="#/ticket/${esc(x.ticketId)}">${esc(x.ticketId)}</a></td><td>${esc(x.subject)}</td>
       <td>${esc(x.creatorName)}<div class="mute">${esc(x.department)}</div></td><td>${esc(catName(x.category))}</td><td>${prioTag(x.priority)}</td><td>${statusTag(x.status)}</td><td class="mute">${date(x.updatedAt)}</td></tr>`).join('')}</tbody></table>
@@ -243,18 +272,65 @@ async function dashboard(alive) {
   };
   view.querySelectorAll('[data-f]').forEach(el => el.addEventListener('input', () => { f[el.dataset.f] = el.value; draw(); }));
   view.querySelectorAll('.stat').forEach(b => (b.onclick = () => { f.card = b.dataset.c; draw(); }));
-  $('#reload').onclick = route;
+  $('#reload').onclick = () => { S.tickets = null; route(); };
   bindPerm();
   draw();
+  if (stale) api('listTickets', {}, true).then(fresh => { S.tickets = fresh; if (alive()) { list = fresh; draw(); } }).catch(() => {});
   if (isAdmin()) {
     const logs = await api('listLogs', { limit: 15 }, true);
     if (alive()) $('#activity').innerHTML = logTable(logs, true);
   }
 }
 
+const quote = v => `“${String(v).length > 120 ? String(v).slice(0, 120) + '…' : v}”`;
+const status = v => (window.I18N[v] ? t(v) : v);
+/* Turns a stored log row into a sentence in the viewer's language. */
+function describe(l) {
+  const en = S.lang === 'en', o = l.oldValue, n = l.newValue;
+  const pick = (bn, e) => (en ? e : bn);
+  const change = (a, b) => `${a || '—'} → ${b || '—'}`;
+  switch (l.action) {
+    case 'LOGIN': return pick('পোর্টালে লগইন করেছেন', 'Signed in');
+    case 'TICKET_CREATED': return pick('নতুন টিকেট তৈরি করেছেন', 'Created the ticket');
+    case 'COMMENT_ADDED': return pick('মন্তব্য করেছেন', 'Added a comment') + (n && !/^CMT-/.test(n) ? ': ' + quote(n) : '');
+    case 'SOLUTION_SUBMITTED': return pick('সমাধান জমা দিয়েছেন', 'Submitted a solution') + ': ' + quote(n);
+    case 'STATUS_CHANGED': return pick('স্ট্যাটাস পরিবর্তন করেছেন', 'Changed status') + ': ' + change(status(o), status(n));
+    case 'MARKED_SOLVED': return pick('টিকেটটি সমাধান হয়েছে বলে নিশ্চিত করেছেন', 'Confirmed the ticket as solved');
+    case 'TICKET_REOPENED': return pick('টিকেটটি পুনরায় খুলেছেন', 'Reopened the ticket') + ` (${pick('আগে ছিল', 'was')} ${status(o)})`;
+    case 'AUTO_SOLVED': return pick('নির্ধারিত সময়ে উত্তর না আসায় স্বয়ংক্রিয়ভাবে সমাধান হয়েছে', 'Automatically solved after no response');
+    case 'REMINDER_SENT': return pick('ইউজারকে নিশ্চিত করার রিমাইন্ডার পাঠানো হয়েছে', 'Sent a confirmation reminder to the user');
+    case 'ATTACHMENT_ADDED': return pick('ফাইল যুক্ত করেছেন', 'Attached a file') + ': ' + n;
+    case 'ATTACHMENT_VIEWED': return pick('ফাইল দেখেছেন', 'Viewed a file') + ': ' + n;
+    case 'ATTACHMENT_DOWNLOADED': return pick('ফাইল ডাউনলোড করেছেন', 'Downloaded a file') + ': ' + n;
+    case 'EDITED_SUBJECT': return pick('বিষয় সম্পাদনা করেছেন', 'Edited the subject') + ': ' + change(quote(o), quote(n));
+    case 'EDITED_DESCRIPTION': return pick('বিবরণ সম্পাদনা করেছেন', 'Edited the description') + ': ' + quote(n);
+    case 'EDITED_CATEGORY': return pick('ক্যাটাগরি পরিবর্তন করেছেন', 'Changed category') + ': ' + change(catName(o), catName(n));
+    case 'EDITED_PRIORITY': return pick('অগ্রাধিকার পরিবর্তন করেছেন', 'Changed priority') + ': ' + change(status(o), status(n));
+    case 'EDITED_DEPARTMENT': return pick('বিভাগ পরিবর্তন করেছেন', 'Changed department') + ': ' + change(o, n);
+    case 'ACCESS_REQUESTED': return pick('পোর্টাল ব্যবহারের অনুমতি চেয়েছেন', 'Requested access') + ': ' + n;
+    case 'USER_CREATED': return pick('নতুন ইউজার যোগ করেছেন', 'Added a user') + ': ' + n;
+    case 'USER_APPROVED': case 'USER_REJECTED': case 'USER_UPDATED': {
+      const head = { USER_APPROVED: pick('ইউজার অনুমোদন করেছেন', 'Approved a user'), USER_REJECTED: pick('ইউজারের অনুরোধ বাতিল করেছেন', 'Rejected a user'), USER_UPDATED: pick('ইউজারের তথ্য আপডেট করেছেন', 'Updated a user') }[l.action];
+      const cut = o.indexOf(': '), email = o.slice(0, cut);
+      const before = o.slice(cut + 2).split(' | '), after = n.split(' | ');
+      const labels = [t('name'), t('department'), t('status')];
+      const userStatus = v => ({ ACTIVE: t('active'), INACTIVE: t('inactive'), PENDING: t('pendingUser'), REJECTED: t('rejected') }[v] || v);
+      const diff = labels.map((label, i) => before[i] === after[i] ? '' : `${label}: ${change(i === 2 ? userStatus(before[i]) : before[i], i === 2 ? userStatus(after[i]) : after[i])}`).filter(Boolean);
+      if ((after[3] || '').trim()) diff.push(t('resetLink'));
+      return `${head}: ${email}${diff.length ? ' (' + diff.join(', ') + ')' : ''}`;
+    }
+    case 'CATEGORY_CREATED': case 'CATEGORY_UPDATED': {
+      const clean = v => v.replace(' / active=TRUE', ` (${t('active')})`).replace(' / active=FALSE', ` (${t('inactive')})`);
+      return l.action === 'CATEGORY_CREATED' ? pick('নতুন ক্যাটাগরি যোগ করেছেন', 'Added a category') + ': ' + clean(n)
+        : pick('ক্যাটাগরি আপডেট করেছেন', 'Updated a category') + ': ' + change(clean(o), clean(n));
+    }
+    case 'LANGUAGE_CHANGED': return pick('ভাষা পরিবর্তন করেছেন', 'Changed language') + ': ' + change(o === 'en' ? 'English' : 'বাংলা', n === 'en' ? 'English' : 'বাংলা');
+    default: return `${l.action} ${o} ${n}`;
+  }
+}
 function logTable(logs, withTicket) {
-  return `<table><thead><tr><th>${t('time')}</th>${withTicket ? `<th>${t('ticketId')}</th>` : ''}<th>${t('actor')}</th><th>${t('action')}</th><th>${t('oldValue')}</th><th>${t('newValue')}</th></tr></thead><tbody>
-  ${logs.map(l => `<tr><td class="mute">${date(l.timestamp)}</td>${withTicket ? `<td>${l.ticketId ? `<a class="tid" href="#/ticket/${esc(l.ticketId)}">${esc(l.ticketId)}</a>` : '—'}</td>` : ''}<td>${esc(l.actorName)}</td><td>${esc(l.action)}</td><td class="pre">${esc(l.oldValue.slice(0, 120))}</td><td class="pre">${esc(l.newValue.slice(0, 120))}</td></tr>`).join('')}</tbody></table>`;
+  return `<table class="logs"><thead><tr><th>${t('time')}</th>${withTicket ? `<th>${t('ticketId')}</th>` : ''}<th>${t('details')}</th></tr></thead><tbody>
+  ${logs.map(l => `<tr><td class="mute when">${date(l.timestamp)}</td>${withTicket ? `<td>${l.ticketId ? `<a class="tid" href="#/ticket/${esc(l.ticketId)}">${esc(l.ticketId)}</a>` : '—'}</td>` : ''}<td class="what"><b>${esc(l.actorName === 'System' ? t('system') : l.actorName)}</b> — ${esc(describe(l))}</td></tr>`).join('')}</tbody></table>`;
 }
 
 /* ---------- Files ---------- */
@@ -268,22 +344,85 @@ function pickFiles(fd) {
   return files;
 }
 const base64 = file => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(',')[1]); r.onerror = no; r.readAsDataURL(file); });
+const IMAGE_TYPES = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
+const imageType = name => IMAGE_TYPES[name.split('.').pop().toLowerCase()];
+
+/* Small JPEG stored with the attachment, so ticket pages show pictures without extra requests. */
+async function thumbnail(blob) {
+  try {
+    const img = await createImageBitmap(blob);
+    for (const [side, quality] of [[220, 0.75], [180, 0.6], [120, 0.5]]) {
+      const k = Math.min(1, side / Math.max(img.width, img.height));
+      const c = Object.assign(document.createElement('canvas'), { width: Math.max(1, Math.round(img.width * k)), height: Math.max(1, Math.round(img.height * k)) });
+      const g = c.getContext('2d');
+      g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+      g.drawImage(img, 0, 0, c.width, c.height);
+      const out = c.toDataURL('image/jpeg', quality);
+      if (out.length <= 30000) return out;
+    }
+  } catch (e) { /* not a readable image */ }
+  return '';
+}
+
 async function uploadAll(files, ticketId, commentId) {
   const failed = [];
-  for (const f of files) {
-    try { await api('uploadAttachment', { ticketId, commentId, fileName: f.name, mimeType: f.type, base64: await base64(f) }); }
-    catch (e) { failed.push(f.name + ' (' + e.message + ')'); }
-  }
+  let next = 0;
+  const worker = async () => {
+    while (next < files.length) {
+      const f = files[next++];
+      try {
+        await api('uploadAttachment', { ticketId, commentId, fileName: f.name, mimeType: f.type, base64: await base64(f), thumbnail: imageType(f.name) ? await thumbnail(f) : '' });
+      } catch (e) { failed.push(f.name + ' (' + e.message + ')'); }
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]); // three uploads at a time
+  delete S.details[ticketId];
   if (failed.length) toast(`${t('fileFail')}: ${failed.join(', ')}`, true);
   return !failed.length;
 }
-async function download(id) {
-  const r = await api('downloadAttachment', { attachmentId: id });
-  const bytes = Uint8Array.from(atob(r.base64), c => c.charCodeAt(0));
-  const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
-  const a = Object.assign(document.createElement('a'), { href: url, download: r.fileName });
+
+async function fetchFile(id, preview) {
+  if (!S.files[id]) {
+    const r = await api('downloadAttachment', { attachmentId: id, preview }, preview);
+    const bytes = Uint8Array.from(atob(r.base64), c => c.charCodeAt(0));
+    // The type comes from an allow-list, never from the uploader.
+    S.files[id] = { name: r.fileName, url: URL.createObjectURL(new Blob([bytes], { type: imageType(r.fileName) || 'application/octet-stream' })) };
+    return { file: S.files[id], fetched: true };
+  }
+  return { file: S.files[id], fetched: false };
+}
+function save(file) {
+  const a = Object.assign(document.createElement('a'), { href: file.url, download: file.name });
   document.body.append(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+async function download(id) {
+  const r = await fetchFile(id, false);
+  save(r.file);
+  if (!r.fetched) api('logDownload', { attachmentId: id }, true).catch(() => {});
+}
+
+function closePreview() {
+  const d = $('#preview');
+  if (d) d.remove();
+}
+async function openPreview(att) {
+  closePreview();
+  const d = document.createElement('dialog');
+  d.id = 'preview';
+  d.innerHTML = `<div class="pv-bar"><span>${esc(att.fileName)}</span><button class="pv-dl" disabled title="${t('download')}" aria-label="${t('download')}">⬇ ${t('download')}</button><button class="ghost pv-x" aria-label="${t('close')}">✕</button></div>
+    <div class="pv-body">${att.thumbnail ? `<img class="pv-low" src="${esc(att.thumbnail)}" alt="">` : ''}<p class="mute">${t('loading')}</p></div>`;
+  document.body.append(d);
+  d.addEventListener('close', () => d.remove());
+  d.addEventListener('click', e => { if (e.target === d) d.close(); });
+  $('.pv-x', d).onclick = () => d.close();
+  d.showModal();
+  try {
+    const { file } = await fetchFile(att.attachmentId, true);
+    $('.pv-body', d).innerHTML = `<img src="${file.url}" alt="${esc(att.fileName)}">`;
+    const b = $('.pv-dl', d);
+    b.disabled = false;
+    b.onclick = () => { save(file); api('logDownload', { attachmentId: att.attachmentId }, true).catch(() => {}); };
+  } catch (e) { $('.pv-body', d).textContent = e.message; }
 }
 
 /* ---------- Ticket ---------- */
@@ -299,16 +438,29 @@ async function newTicket() {
     const files = pickFiles(fd);
     created = await api('createTicket', { requestId, subject: fd.get('subject'), description: fd.get('description'), category: fd.get('category'), priority: fd.get('priority') });
     const ok = await uploadAll(files, created.ticketId, '');
+    S.tickets = null;
     if (ok) toast(`${t('created_ok')}: ${created.ticketId}`);
     location.hash = '#/ticket/' + created.ticketId;
   });
 }
 
 async function ticketPage(alive, id) {
-  const d = await api('getTicket', { ticketId: id });
+  // A cached copy is shown at once; if the server has something newer, the page is redrawn.
+  const known = S.details[id];
+  if (known) {
+    api('getTicket', { ticketId: id }, true).then(fresh => {
+      if (!alive() || JSON.stringify(fresh) === JSON.stringify(known)) return;
+      S.details[id] = fresh;
+      const typing = [...view.querySelectorAll('textarea, input[type=file]')].some(el => el.value);
+      if (typing || $('#preview')) toast(t('changed')); else route();
+    }).catch(() => {});
+  }
+  const d = known || (S.details[id] = await api('getTicket', { ticketId: id }));
   if (!alive()) return;
   const x = d.ticket, can = d.can;
-  const files = cid => d.attachments.filter(a => a.commentId === cid).map(a => `<button class="file" data-file="${esc(a.attachmentId)}">📎 ${esc(a.fileName)} (${Math.ceil(a.size / 1024)} KB)</button>`).join('');
+  const files = cid => d.attachments.filter(a => a.commentId === cid).map(a => imageType(a.fileName)
+    ? `<button class="thumb" data-img="${esc(a.attachmentId)}" title="${esc(a.fileName)}">${a.thumbnail ? `<img src="${esc(a.thumbnail)}" alt="${esc(a.fileName)}">` : '<span class="ph">🖼</span>'}<small>${esc(a.fileName)}</small></button>`
+    : `<button class="file" data-file="${esc(a.attachmentId)}">📎 ${esc(a.fileName)} (${Math.ceil(a.size / 1024)} KB)</button>`).join('');
   const message = c => `<div class="msg ${c.senderRole === 'ADMIN' ? 'admin' : ''} ${c.type === 'SOLUTION' ? 'solution' : ''}"><div class="mute">${c.type === 'SOLUTION' ? `<b>${t('solution')}</b> · ` : ''}${esc(c.senderName)} (${esc(c.senderRole)}) · ${date(c.createdAt)}</div><div class="pre">${esc(c.message)}</div>${files(c.commentId)}</div>`;
   const solutions = d.comments.filter(c => c.type === 'SOLUTION');
   const adminStatuses = ['SOLVED_USER', 'SOLVED_AUTO'].includes(x.status) ? ['CLOSED', 'REOPENED'] : x.status === 'CLOSED' ? ['REOPENED'] : ['OPEN', 'IN_PROGRESS', 'CLOSED'].filter(s => s !== x.status);
@@ -328,24 +480,39 @@ async function ticketPage(alive, id) {
     ${can.reopen ? `<form class="card" id="reopenForm"><label>${t('reopenReason')}<textarea name="reason" maxlength="5000"></textarea></label><button type="submit">${t('reopen')}</button></form>` : ''}
     ${can.attach ? `<form class="card" id="fileForm">${fileInput()}<button type="submit" class="ghost">${t('upload')}</button></form>` : ''}
     <div class="card"><h2>${t('history')}</h2><div class="scroll">${logTable(d.logs.slice().reverse())}</div></div>`;
-  const done = () => { toast(t('saved')); route(); poll(); };
+  const done = detail => {
+    if (detail) S.details[id] = detail; else delete S.details[id];
+    S.tickets = null; toast(t('saved')); route(); poll();
+  };
+  const act = async (action, data) => (await api(action, { ticketId: id, returnTicket: true, ...data })).detail;
+  view.querySelectorAll('[data-img]').forEach(b => (b.onclick = () => openPreview(d.attachments.find(a => a.attachmentId === b.dataset.img))));
+  // Images uploaded before this update have no stored thumbnail: load them one by one.
+  (async () => {
+    for (const a of d.attachments.filter(a => imageType(a.fileName) && !a.thumbnail)) {
+      if (!alive()) return;
+      try {
+        const { file } = await fetchFile(a.attachmentId, true);
+        view.querySelectorAll(`[data-img="${CSS.escape(a.attachmentId)}"] .ph`).forEach(ph => { ph.outerHTML = `<img src="${file.url}" alt="">`; });
+      } catch (e) { /* placeholder stays */ }
+    }
+  })();
   view.querySelectorAll('[data-file]').forEach(b => (b.onclick = () => run(b, () => download(b.dataset.file))));
   const solve = $('#solve');
-  if (solve) solve.onclick = () => confirm(t('confirm')) && run(solve, async () => { await api('markSolved', { ticketId: id }); done(); });
+  if (solve) solve.onclick = () => confirm(t('confirm')) && run(solve, async () => done(await act('markSolved')));
   if (can.manage) {
     $('#editBtn').onclick = () => { $('#editForm').hidden = !$('#editForm').hidden; };
-    $('#applyStatus').onclick = e => confirm(t('confirm')) && run(e.target, async () => { await api('changeStatus', { ticketId: id, status: $('#newStatus').value }); done(); });
-    onSubmit($('#editForm'), async fd => { await api('editTicket', Object.assign({ ticketId: id }, Object.fromEntries(fd))); done(); });
+    $('#applyStatus').onclick = e => confirm(t('confirm')) && run(e.target, async () => done(await act('changeStatus', { status: $('#newStatus').value })));
+    onSubmit($('#editForm'), async fd => done(await act('editTicket', Object.fromEntries(fd))));
   }
   const withFiles = (action, field) => async (fd, requestId) => {
     const list = pickFiles(fd);
-    const r = await api(action, { ticketId: id, requestId, [field]: fd.get(field) });
-    await uploadAll(list, id, r.commentId);
-    done();
+    const r = await api(action, { ticketId: id, requestId, [field]: fd.get(field), returnTicket: !list.length });
+    if (list.length) await uploadAll(list, id, r.commentId);
+    done(r.detail);
   };
   onSubmit($('#commentForm'), withFiles('addComment', 'message'));
   onSubmit($('#solutionForm'), withFiles('submitSolution', 'solution'));
-  onSubmit($('#reopenForm'), async fd => { await api('reopenTicket', { ticketId: id, reason: fd.get('reason') }); done(); });
+  onSubmit($('#reopenForm'), async fd => done(await act('reopenTicket', { reason: fd.get('reason') })));
   onSubmit($('#fileForm'), async fd => { const list = pickFiles(fd); if (list.length && await uploadAll(list, id, '')) toast(t('saved')); route(); });
   if (S.notif.items.some(n => n.ticketId === id && !n.read)) {
     api('markRead', { ticketId: id }, true).then(n => { S.notif = n; renderTop(); }).catch(() => {});
@@ -358,7 +525,7 @@ async function notifPage(alive) {
   if (!alive()) return;
   S.notif = n; renderTop();
   view.innerHTML = `${notifBanner(true)}<div class="row" style="justify-content:space-between"><h1>${t('notifications')}</h1>${n.unread ? `<button class="ghost" id="all">${t('markAll')}</button>` : ''}</div>
-    <div class="card">${n.items.map((i, k) => `<a class="note ${i.read ? '' : 'unread'}" href="#/ticket/${esc(i.ticketId)}" data-n="${k}">${esc(text(i))}<div class="mute">${date(i.createdAt)}</div></a>`).join('') || `<p class="mute">${t('noNotif')}</p>`}</div>`;
+    <div class="card">${n.items.map((i, k) => `<a class="note ${i.read ? '' : 'unread'}" href="${esc(linkOf(i))}" data-n="${k}">${esc(text(i))}<div class="mute">${date(i.createdAt)}</div></a>`).join('') || `<p class="mute">${t('noNotif')}</p>`}</div>`;
   bindPerm();
   view.querySelectorAll('[data-n]').forEach(a => (a.onclick = e => { e.preventDefault(); openNotification(n.items[a.dataset.n]); }));
   const all = $('#all');
@@ -383,20 +550,33 @@ async function usersPage(alive) {
   let users = await api('listUsers');
   if (!alive()) return;
   const draw = u => {
-    view.innerHTML = `<h1>${t('users')} (${users.length})</h1><form class="card"><h2>${u ? t('edit') : t('addUser')}</h2><div class="row">
+    const requests = users.filter(r => r.status === 'PENDING');
+    const members = users.filter(r => r.status !== 'PENDING');
+    const depts = [...new Set(users.map(r => r.department).filter(Boolean))].sort();
+    view.innerHTML = `<h1>${t('users')} (${members.length})</h1><datalist id="depts">${depts.map(d => `<option value="${esc(d)}">`).join('')}</datalist>
+      ${requests.length ? `<div class="card requests"><h2>${t('requests')} (${requests.length})</h2>${requests.map((r, i) => `<div class="request" data-r="${i}"><div><b>${esc(r.name)}</b><div class="mute">${esc(r.email)} · ${date(r.createdAt)}</div></div>
+        <input list="depts" placeholder="${t('department')}" aria-label="${t('department')}"><button data-do="ACTIVE">${t('approve')}</button><button class="danger" data-do="REJECTED">${t('reject')}</button></div>`).join('')}</div>` : ''}
+      <form class="card userform"><h2>${u ? t('edit') : t('addUser')}</h2><div class="row">
       <label>${t('name')}<input name="name" required value="${esc(u && u.name)}"></label>
       <label>${t('email')}<input name="email" type="email" required ${u ? 'disabled' : ''} value="${esc(u && u.email)}"></label>
-      <label>${t('department')}<input name="department" required value="${esc(u && u.department)}"></label>
-      <label>${t('status')}<select name="status">${opt('ACTIVE', t('active'), u && u.status)}${opt('INACTIVE', t('inactive'), u && u.status)}</select></label></div>
+      <label>${t('department')}<input name="department" list="depts" required value="${esc(u && u.department)}"></label>
+      <label>${t('status')}<select name="status">${opt('ACTIVE', t('active'), u && u.status)}${opt('INACTIVE', t('inactive'), u && u.status)}${u && u.status === 'REJECTED' ? opt('REJECTED', t('rejected'), u.status) : ''}</select></label></div>
       ${u && u.linked ? `<label><input type="checkbox" name="reset" style="width:auto"> ${t('resetLink')}</label>` : ''}
       <button type="submit">${u ? t('save') : t('add')}</button> ${u ? `<button type="button" class="ghost" id="cancel">${t('cancel')}</button>` : ''}</form>
       <div class="card scroll"><table><thead><tr>${['name', 'email', 'department', 'status', 'lastLogin'].map(k => `<th>${t(k)}</th>`).join('')}<th></th></tr></thead><tbody>
-      ${users.map((r, i) => `<tr><td>${esc(r.name)} ${r.role === 'ADMIN' ? '<span class="tag">ADMIN</span>' : ''}</td><td>${esc(r.email)}</td><td>${esc(r.department)}</td><td>${t(r.status === 'ACTIVE' ? 'active' : 'inactive')}</td><td class="mute">${date(r.lastLogin)}</td><td><button class="ghost" data-u="${i}">${t('edit')}</button></td></tr>`).join('')}</tbody></table></div>`;
-    view.querySelectorAll('[data-u]').forEach(b => (b.onclick = () => { draw(users[b.dataset.u]); scrollTo(0, 0); }));
-    if (u) $('#cancel').onclick = () => draw();
-    onSubmit($('form', view), async fd => {
-      users = await api('saveUser', { userId: u && u.userId, name: fd.get('name'), email: fd.get('email'), department: fd.get('department'), status: fd.get('status'), resetGoogleLink: fd.get('reset') === 'on' });
+      ${members.map((r, i) => `<tr><td>${esc(r.name)} ${r.role === 'ADMIN' ? '<span class="tag">ADMIN</span>' : ''}</td><td>${esc(r.email)}</td><td>${esc(r.department)}</td><td>${t({ ACTIVE: 'active', INACTIVE: 'inactive', REJECTED: 'rejected' }[r.status] || r.status)}</td><td class="mute">${date(r.lastLogin)}</td><td><button class="ghost" data-u="${i}">${t('edit')}</button></td></tr>`).join('')}</tbody></table></div>`;
+    view.querySelectorAll('[data-u]').forEach(b => (b.onclick = () => { draw(members[b.dataset.u]); scrollTo(0, 0); }));
+    view.querySelectorAll('[data-do]').forEach(b => (b.onclick = () => run(b, async () => {
+      const row = b.closest('[data-r]'), r = requests[row.dataset.r], department = $('input', row).value.trim();
+      if (b.dataset.do === 'ACTIVE' && !department) { $('input', row).focus(); throw new Error(t('needDept')); }
+      if (b.dataset.do === 'REJECTED' && !confirm(t('confirm'))) return;
+      users = await api('saveUser', { userId: r.userId, name: r.name, department, status: b.dataset.do });
       toast(t('saved')); draw();
+    })));
+    if (u) $('#cancel').onclick = () => draw();
+    onSubmit($('.userform', view), async fd => {
+      users = await api('saveUser', { userId: u && u.userId, name: fd.get('name'), email: fd.get('email'), department: fd.get('department'), status: fd.get('status'), resetGoogleLink: fd.get('reset') === 'on' });
+      S.tickets = null; toast(t('saved')); draw();
     });
   };
   draw();
@@ -428,6 +608,6 @@ async function logsPage(alive) {
   await load('');
 }
 
-if (S.token) start().catch(e => { toast(e.message, true); if (S.token) renderLogin(); });
+if (S.token) start().catch(e => { toast(e.message, true); if (S.token && !S.me) renderLogin(); });
 else renderLogin();
 })();

@@ -15,6 +15,7 @@ h1{font-size:22px;margin:0 0 14px}h2{font-size:16px;margin:0 0 10px}
 .stat b{display:block;font-size:26px}.stat span{color:var(--mute);font-size:13px}.stat.on{border-color:var(--brand);box-shadow:0 0 0 1px var(--brand)}
 button,.btn{background:var(--brand);color:var(--brand-ink);border:1px solid var(--brand);border-radius:7px;padding:7px 14px;font:inherit;cursor:pointer;text-decoration:none;display:inline-block}
 button.ghost,.btn.ghost{background:transparent;color:var(--brand)}button.danger{background:var(--bad);border-color:var(--bad)}
+button.red, .btn.red {    background: #c61e49;    color: #ffffff;}
 button:disabled{opacity:.5;cursor:wait}
 input,select,textarea{font:inherit;width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:7px;background:#fff;color:inherit}
 textarea{min-height:100px;resize:vertical}
@@ -53,3 +54,4 @@ dialog#preview::backdrop{background:rgba(10,15,20,.75)}
 .pv-body{padding:12px;text-align:center;overflow:auto;max-height:calc(92vh - 62px)}.pv-body img{max-width:100%;max-height:calc(92vh - 90px)}.pv-body img.pv-low{width:220px;filter:blur(2px);display:block;margin:auto}
 .logs .when{white-space:nowrap}.logs .what{overflow-wrap:anywhere;min-width:240px}
 .request{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:10px 0;border-top:1px solid var(--line)}.request>div{flex:1;min-width:220px}.request input{width:220px}
+
